@@ -2,7 +2,7 @@ ARG VERSION=3.1.0
 ARG JAVA=21
 ARG OPENTELEMETRY_AGENT_VERSION=2.28.1
 
-FROM alpine:3.23 as builder
+FROM alpine:3.25 as builder
 
 # Re-declare to use in this stage (inherits the value from global)
 ARG VERSION
@@ -31,10 +31,7 @@ RUN apk add --no-cache \
         maven \
         tar \
         wget \
-        xmlstarlet \
-        libcrypto3 \
-        libssl3 \
-        zlib=1.4-r0
+        xmlstarlet
 
 COPY settings.xml download.sh cibseven-run.sh cibseven-tomcat.sh cibseven-wildfly.sh  /tmp/
 
@@ -44,7 +41,9 @@ COPY wait_for_it-lib.sh /camunda/
 
 ##### FINAL IMAGE #####
 
-FROM alpine:3.23
+# Named so that pipeline.sh can exclude this stage from the GitHub Actions layer cache
+# (--no-cache-filter final): "apk upgrade" below must run on every CI build.
+FROM alpine:3.25 AS final
 
 # Re-declare to use in this stage (inherits the value from global)
 ARG VERSION
@@ -102,9 +101,15 @@ ENV OTEL_SERVICE_NAME=cibseven \
 
 EXPOSE 8080 8000 9464
 
+# "apk upgrade" first: "apk add" leaves packages that the base image already contains
+# (busybox, libcrypto3, libssl3, zlib, ...) at the base image's version, so fixes
+# published in the Alpine repository after the base image was built would be missed.
+# No exact version pins: Alpine drops superseded package versions from its repository,
+# so a pin such as zlib=1.4-r0 breaks the build once 1.4-r1 is released.
 # Downgrading wait-for-it is necessary until this PR is merged
 # https://github.com/vishnubob/wait-for-it/pull/68
-RUN apk add --no-cache \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache \
         bash \
         ca-certificates \
         curl \
@@ -112,9 +117,6 @@ RUN apk add --no-cache \
         tzdata \
         tini \
         xmlstarlet \
-        libcrypto3 \
-        libssl3 \
-        zlib=1.4-r0 \
     && curl -o /usr/local/bin/wait-for-it.sh \
       "https://raw.githubusercontent.com/vishnubob/wait-for-it/a454892f3c2ebbc22bd15e446415b8fcb7c1cfa4/wait-for-it.sh" \
     && chmod +x /usr/local/bin/wait-for-it.sh
