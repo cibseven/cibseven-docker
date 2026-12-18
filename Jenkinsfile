@@ -1,6 +1,6 @@
 #!groovy
 
-@Library('cib-pipeline-library') _
+@Library('cib-pipeline-library@5.0.0') _
 
 import de.cib.pipeline.library.Constants
 import de.cib.pipeline.library.kubernetes.BuildPodCreator
@@ -15,7 +15,7 @@ pipeline {
       yaml BuildPodCreator.fromScratch(this)
           .withMavenJdk17Container()
           .withSyftContainer()
-          .withKanikoContainer([
+          .withBuildkitContainer([
                         resources: [
                             cpu: '4',
                             memory: '16Gi',
@@ -59,7 +59,6 @@ pipeline {
   stages {
     stage('prepare workspace and checkout') {
       steps {
-        printSettings()
         script {
           cibsevenVersion = sh(
             script: 'grep VERSION= Dockerfile | head -n1 | cut -d = -f 2',
@@ -82,13 +81,11 @@ pipeline {
         expression { params.DEPLOY_HARBOR_CIB_DE == true }
       }
       steps {
-        container(Constants.KANIKO_CONTAINER) {
-          script {
-            // oci-1-1 confirmed working against harbor.cib.de
-            getDistrosToBuild().each { distro ->
-              getJavaVersionsToBuild().each { javaVersion ->
-                pushImage("harbor.cib.de/dev", "linux/amd64", cibsevenVersion, distro, javaVersion, "oci-1-1")
-              }
+        script {
+          // oci-1-1 confirmed working against harbor.cib.de
+          getDistrosToBuild().each { distro ->
+            getJavaVersionsToBuild().each { javaVersion ->
+              pushImage("harbor.cib.de/dev", "linux/amd64", cibsevenVersion, distro, javaVersion, "oci-1-1")
             }
           }
         }
@@ -103,14 +100,12 @@ pipeline {
         }
       }
       steps {
-        container(Constants.KANIKO_CONTAINER) {
-          script {
-            // Docker Hub's OCI 1.1 referrers support is unconfirmed; skip SBOM deployment
-            // there until a mode is verified and explicitly set.
-            getDistrosToBuild().each { distro ->
-              getJavaVersionsToBuild().each { javaVersion ->
-                pushImage("docker.io/cibseven", "linux/amd64", cibsevenVersion, distro, javaVersion, "none")
-              }
+        script {
+          // Docker Hub's OCI 1.1 referrers support is unconfirmed; skip SBOM deployment
+          // there until a mode is verified and explicitly set.
+          getDistrosToBuild().each { distro ->
+            getJavaVersionsToBuild().each { javaVersion ->
+              pushImage("docker.io/cibseven", "linux/amd64", cibsevenVersion, distro, javaVersion, "none")
             }
           }
         }
@@ -131,101 +126,84 @@ def getJavaVersionsToBuild() {
 }
 
 def pushImage(String destination, String platform, String cibsevenVersion, String distro, String javaVersion, String sbomDeployMode) {
-  withMaven(options: []) {
-    // Java 21 is the default and keeps the unprefixed tags; other Java versions get a javaNN- prefix.
-    def javaPrefix = javaVersion == '21' ? "" : "java${javaVersion}-"
-    def prefix = javaPrefix
-    if (platform == "linux/arm64") {
-      prefix = prefix + "arm64-"
+  // Java 21 is the default and keeps the unprefixed tags; other Java versions get a javaNN- prefix.
+  def javaPrefix = javaVersion == '21' ? "" : "java${javaVersion}-"
+  def prefix = javaPrefix
+  if (platform == "linux/arm64") {
+    prefix = prefix + "arm64-"
+  }
+  if (distro && distro != '') {
+    prefix = prefix + "${distro}-"
+  }
+
+  def isDefault = distro == 'tomcat'
+  def isSnapshot = cibsevenVersion.endsWith('-SNAPSHOT')
+  def deployLatest = !isSnapshot
+  def imageTag = "${prefix}${cibsevenVersion}"
+  def sbomFile = "cibseven-${imageTag}.cdx.json"
+  def primaryImageRef = "${destination}/cibseven:${imageTag}"
+  sbomDeployMode = (sbomDeployMode == "oci-1-1") ? sbomDeployMode : "none"
+
+  // Additional tags of the same image
+  def extraDestinations = []
+  if (deployLatest) {
+    extraDestinations.add("${destination}/cibseven:${prefix}latest")
+    if (isDefault) {
+      extraDestinations.add("${destination}/cibseven:${javaPrefix}${cibsevenVersion}")
+      extraDestinations.add("${destination}/cibseven:${javaPrefix}latest")
     }
-    if (distro && distro != '') {
-      prefix = prefix + "${distro}-"
-    }
+  }
 
-    def isDefault = distro == 'tomcat'
-    def isSnapshot = cibsevenVersion.endsWith('-SNAPSHOT')
-    def deployLatest = !isSnapshot
-    def distroArg = "--build-arg DISTRO=\"${distro}\""
-    def baseVersion = cibsevenVersion.replace('-SNAPSHOT', '')
-    def versionArg = "--build-arg VERSION=\"${baseVersion}\""
-    def snapshotArg = "--build-arg SNAPSHOT=${isSnapshot}"
-    def javaArg = "--build-arg JAVA=\"${javaVersion}\""
-    def imageTag = "${prefix}${cibsevenVersion}"
-    def sbomFile = "cibseven-${imageTag}.cdx.json"
-    def primaryImageRef = "${destination}/cibseven:${imageTag}"
-    sbomDeployMode = (sbomDeployMode == "oci-1-1") ? sbomDeployMode : "none"
+  buildContainerImage(
+    imageName: primaryImageRef,
+    extraDestinations: extraDestinations,
+    credentials: getRegistryCredentials(),
+    args: [
+      DISTRO: distro,
+      // Base version without the -SNAPSHOT suffix
+      VERSION: cibsevenVersion.replace('-SNAPSHOT', ''),
+      SNAPSHOT: isSnapshot,
+      JAVA: javaVersion
+    ],
+    builderArgs: [platform: platform],
+    metadata: [licenses: ['Apache-2.0']]
+  )
 
-    def destinations = "--destination=\"${destination}/cibseven:${prefix}${cibsevenVersion}\""
-    if (deployLatest) {
-      destinations += " --destination=\"${destination}/cibseven:${prefix}latest\""
-      if (isDefault) {
-        destinations += " --destination=\"${destination}/cibseven:${javaPrefix}${cibsevenVersion}\""
-        destinations += " --destination=\"${destination}/cibseven:${javaPrefix}latest\""
-      }
-    }
-
-    // Clean Kaniko workspace BEFORE build to prevent layer accumulation.
-    // Kaniko names its per-instruction snapshot dirs with random numbers
-    // (/kaniko/3449398282, ...)
-    sh """
-      rm -rf /workspace/* /kaniko/.docker/* /kaniko/[0-9]* 2>/dev/null || true
-    """
-
-    sh """
-      /kaniko/executor --dockerfile `pwd`/Dockerfile \
-          --context `pwd` \
-          --custom-platform=${platform} \
-          ${destinations} \
-          --cache=false \
-          --cleanup \
-          ${distroArg} \
-          ${versionArg} \
-          ${snapshotArg} \
-          ${javaArg}
-    """
-
-    if (sbomDeployMode != "none") {
-      generateSbom(primaryImageRef, sbomFile)
-      deploySbomToRegistry(primaryImageRef, sbomFile)
-    }
+  if (sbomDeployMode != "none") {
+    publishSbomToRegistry(primaryImageRef, sbomFile)
   }
 }
 
-// Scans the already-pushed image straight from the registry (no second build needed).
-def generateSbom(String imageRef, String sbomFile) {
-  // Kaniko's registry credentials live only in its own container; copy them onto the
-  // shared workspace so the Syft container below can reuse them to pull the image.
-  def dockerConfigDir = "${env.WORKSPACE}/.docker-config-for-sbom"
-  sh "mkdir -p ${dockerConfigDir} && cp /kaniko/.docker/config.json ${dockerConfigDir}/config.json"
+// Credentials for Docker Hub. The library always adds those for harbor.cib.de.
+def getRegistryCredentials() {
+  return [[
+    host: Constants.CIBSEVEN_DOCKERHUB_CONTAINER_REGISTRY_HOST,
+    credentialsId: Constants.CIBSEVEN_DOCKERHUB_CONTAINER_REGISTRY_CREDENTIALS_ID
+  ]]
+}
 
-  try {
-    container(Constants.SYFT_CONTAINER) {
+// Scans the already-pushed image straight from the registry (no second build needed)
+// and attaches the SBOM to the image via the OCI 1.1 referrers API (confirmed working on Harbor).
+def publishSbomToRegistry(String imageRef, String sbomFile) {
+  def cosignBinary = downloadCosign()
+
+  container(Constants.SYFT_CONTAINER) {
+    withContainerRegistryCredentials(getRegistryCredentials()) {
       sh """
-        DOCKER_CONFIG=${dockerConfigDir} syft ${imageRef} \
+        /syft ${imageRef} \
             --scope all-layers \
             --output cyclonedx-json=${sbomFile}
         test -s ${sbomFile}
         grep -Eq '"bomFormat"[[:space:]]*:[[:space:]]*"CycloneDX"' ${sbomFile}
+
+        COSIGN_EXPERIMENTAL=1 ${cosignBinary} attach sbom \
+            --sbom ${sbomFile} \
+            --type cyclonedx \
+            --registry-referrers-mode oci-1-1 \
+            "${imageRef}"
       """
     }
-  } finally {
-    // Held a copy of the registry credentials - remove it regardless of success/failure.
-    sh "rm -rf ${dockerConfigDir}"
   }
-}
-
-// Attaches the already-generated SBOM to the image via the real OCI 1.1 referrers API
-// (confirmed working on Harbor).
-def deploySbomToRegistry(String imageRef, String sbomFile) {
-  def cosignBinary = downloadCosign()
-
-  sh """
-    DOCKER_CONFIG=/kaniko/.docker COSIGN_EXPERIMENTAL=1 ${cosignBinary} attach sbom \
-        --sbom ${sbomFile} \
-        --type cyclonedx \
-        --registry-referrers-mode oci-1-1 \
-        "${imageRef}"
-  """
 }
 
 // cosign/curl are not available on this Jenkins agent, so fetch the cosign binary
@@ -238,14 +216,16 @@ def downloadCosign() {
   def cosignBinary = "${env.WORKSPACE}/target/tools/cosign-linux-amd64"
   if (!fileExists(cosignBinary)) {
     container(Constants.MAVEN_JDK_17_CONTAINER) {
-      sh """
-        mvn -q org.codehaus.mojo:wagon-maven-plugin:3.0.0:download-single \
-            -Dwagon.url=https://github.com/sigstore/cosign/releases/download/${cosignVersion} \
-            -Dwagon.fromFile=cosign-linux-amd64 \
-            -Dwagon.toDir=target/tools
-        echo '${cosignSha256}  ${cosignBinary}' | sha256sum -c -
-        chmod +x ${cosignBinary}
-      """
+      withMaven(options: []) {
+        sh """
+          mvn -q org.codehaus.mojo:wagon-maven-plugin:3.0.0:download-single \
+              -Dwagon.url=https://github.com/sigstore/cosign/releases/download/${cosignVersion} \
+              -Dwagon.fromFile=cosign-linux-amd64 \
+              -Dwagon.toDir=target/tools
+          echo '${cosignSha256}  ${cosignBinary}' | sha256sum -c -
+          chmod +x ${cosignBinary}
+        """
+      }
     }
   }
   return cosignBinary
